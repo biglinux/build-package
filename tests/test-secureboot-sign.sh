@@ -3,8 +3,9 @@
 # image shim starts, and the modules the kernel did not sign itself, with a
 # key a CA certifies. Shim and the kernel refuse anything else, and a module
 # left with DKMS's throwaway signature does not load under lockdown.
-# Needs openssl, sbsigntools, fakeroot, kmod and zstd, and a host kernel
-# module signed at build time to stand in for both kinds of module.
+# Needs openssl, sbsigntools, fakeroot, kmod, zstd and makepkg (its dirsize is
+# the size oracle), and a host kernel module signed at build time to stand in
+# for both kinds of module.
 set -Eeuo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
