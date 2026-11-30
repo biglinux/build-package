@@ -42,6 +42,7 @@ failed_step() {
     case $1 in
         build-failure) printf 'building the package' ;;
         publish-failure) printf 'publishing the package' ;;
+        sign-failure) printf 'signing the package for Secure Boot' ;;
     esac
 }
 

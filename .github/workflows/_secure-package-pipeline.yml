@@ -108,8 +108,10 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
+    # Pinned by digest: a tag can be moved to another image by whoever pushes
+    # to it. A new builder image reaches the builds through a commit here.
     container:
-      image: ${{ inputs.builder_image }}
+      image: talesam/community-build@sha256:49a9fd03f5939c9fc2cec1ece6878b3a0bd7611f15fe43a48cef02cffc1995a4
     steps:
       - name: Record build start
         id: timing
@@ -126,7 +128,7 @@ jobs:
           fetch-depth: 1
 
       - name: Build unsigned package
-        uses: ./
+        uses: $/
         with:
           build_env: ${{ inputs.build_env }}
           branch_type: ${{ inputs.branch_type }}
@@ -139,16 +141,6 @@ jobs:
           pkgbuild_path: ${{ inputs.pkgbuild_path }}
           aur_commit: ${{ inputs.aur_commit }}
           aur_pkgrel: ${{ inputs.aur_pkgrel }}
-          # The one secret a build may see: the Secure Boot key, for
-          # biglinux/big-kernel alone, whose PKGBUILDs sign the kernel and
-          # its modules while they build (big-kernel/secureboot/sign.sh).
-          # Every other build gets an empty value. The key must stay the one
-          # users enrolled: a new one would not boot their systems.
-          secureboot_key: >-
-            ${{ inputs.build_env != 'aur'
-            && (inputs.source_url == 'https://github.com/biglinux/big-kernel'
-                || inputs.source_url == 'https://github.com/biglinux/big-kernel.git')
-            && secrets.SECUREBOOT_KEY || '' }}
 
       # Artifacts refuse ':' in file names, and a package with an epoch has
       # one (name-1:2.0-1-any.pkg.tar.zst): the files travel inside a tar.
@@ -180,17 +172,111 @@ jobs:
             echo
             echo "- Duration inside runner: ${duration}s"
             echo "- Artifact digest: ${ARTIFACT_DIGEST:-unavailable}"
-            echo '- User-managed repository/environment secrets passed to build commands: none, but the Secure Boot key for biglinux/big-kernel'
+            echo '- User-managed repository/environment secrets passed to build commands: none'
             echo '- GITHUB_TOKEN: contents read; checkout credentials are not persisted'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Whether the build is one of biglinux/big-kernel, whose kernels, modules
+  # and GRUB are signed for Secure Boot. The source URL is compared here
+  # alone, after the forms a dispatch may type (a trailing slash, .git).
+  classify:
+    name: Classify the source
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      secureboot: ${{ steps.classify.outputs.secureboot }}
+    steps:
+      - name: Classify
+        id: classify
+        shell: bash
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+          BUILD_ENV: ${{ inputs.build_env }}
+        run: |
+          url=${SOURCE_URL%/}
+          url=${url%.git}
+          secureboot=false
+          if [[ $BUILD_ENV != aur && ${url,,} == https://github.com/biglinux/big-kernel ]]; then
+            secureboot=true
+          fi
+          echo "secureboot=$secureboot" >> "$GITHUB_OUTPUT"
+
+  # The Secure Boot key never enters the build container: this job takes the
+  # unsigned packages, signs what shim and the kernel check, verifies every
+  # signature and hands the packages on. It runs in a fresh runner, outside
+  # the builder image, in the "secureboot" environment, which holds the key
+  # and can be limited to protected branches. Without the key it fails, so
+  # an unsigned kernel is never published.
+  secureboot-sign:
+    name: Sign for Secure Boot in a fresh runner
+    needs: [build, classify]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.classify.outputs.secureboot == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: secureboot
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted pipeline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download and verify build artifact
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifact
+          digest-mismatch: error
+
+      - name: Install signing tools
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sbsigntool libarchive-tools zstd xz-utils kmod openssl >/dev/null
+
+      - name: Sign the packages
+        shell: bash
+        env:
+          SIGNING_KEY: ${{ secrets.SECUREBOOT_SIGNING_KEY }}
+          SIGNING_CERT: ${{ vars.SECUREBOOT_SIGNING_CERT }}
+          CA_CERT: ${{ vars.SECUREBOOT_CA_CERT }}
+        run: |
+          if [[ -z $SIGNING_KEY || -z $SIGNING_CERT || -z $CA_CERT ]]; then
+            echo 'The secureboot environment lacks SECUREBOOT_SIGNING_KEY, SECUREBOOT_SIGNING_CERT or SECUREBOOT_CA_CERT: big-kernel packages are never published unsigned' >&2
+            exit 1
+          fi
+          keys=$(mktemp -d "$RUNNER_TEMP/secureboot.XXXXXX")
+          trap 'rm -rf "$keys"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$keys/signing.key")
+          printf '%s\n' "$SIGNING_CERT" > "$keys/signing.crt"
+          printf '%s\n' "$CA_CERT" > "$keys/ca.crt"
+          mkdir unpacked
+          tar -C unpacked -xf artifact/package.tar
+          sudo bash scripts/secureboot-sign.sh "$keys/signing.key" "$keys/signing.crt" "$keys/ca.crt" unpacked/packages/*.pkg.tar.zst
+          (cd unpacked/packages && sha256sum ./*.pkg.tar.zst) > unpacked/metadata/SHA256SUMS.unsigned
+          tar -C unpacked -cf package.tar .
+
+      - name: Upload signed package artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: package-secureboot-${{ github.run_id }}-${{ github.run_attempt }}
+          path: package.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+          include-hidden-files: true
 
   publish:
     name: Sign and publish in a fresh runner
     # announce only hands over its message id: a failed announcement must not
     # skip the publication, hence the explicit build check instead of the
     # implicit success() of every job in needs.
-    needs: [build, announce]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (inputs.push_to_repo == 'true' || (inputs.publish_github == 'true' && inputs.branch_type != 'testing' && inputs.branch_type != 'aur')) }}
+    needs: [build, announce, classify, secureboot-sign]
+    # A big-kernel build publishes only what secureboot-sign signed.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.classify.result == 'success' && (needs.classify.outputs.secureboot != 'true' || needs.secureboot-sign.result == 'success') && (inputs.push_to_repo == 'true' || (inputs.publish_github == 'true' && inputs.branch_type != 'testing' && inputs.branch_type != 'aur')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: package-production
@@ -222,7 +308,7 @@ jobs:
       - name: Download and verify build artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ needs.classify.outputs.secureboot == 'true' && 'package-secureboot' || 'package' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: artifact
           digest-mismatch: error
 
@@ -290,7 +376,7 @@ jobs:
 
   notify:
     name: Send final notification
-    needs: [build, publish, announce]
+    needs: [build, classify, secureboot-sign, publish, announce]
     if: always()
     runs-on: ubuntu-latest
     environment: package-notifications
@@ -309,10 +395,18 @@ jobs:
         shell: bash
         env:
           BUILD_RESULT: ${{ needs.build.result }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          SIGN_RESULT: ${{ needs.secureboot-sign.result }}
           PUBLISH_RESULT: ${{ needs.publish.result }}
         run: |
+          # A failed signing or classification skips publish: that is a
+          # failure, never a build that was only not published.
           if [[ $BUILD_RESULT != success ]]; then
             status=build-failure
+          elif [[ $CLASSIFY_RESULT != success ]]; then
+            status=publish-failure
+          elif [[ $SIGN_RESULT == failure || $SIGN_RESULT == cancelled ]]; then
+            status=sign-failure
           elif [[ $PUBLISH_RESULT == skipped ]]; then
             status=build-success
           elif [[ $PUBLISH_RESULT != success ]]; then

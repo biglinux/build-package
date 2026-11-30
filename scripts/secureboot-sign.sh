@@ -1,0 +1,165 @@
+#!/bin/bash
+# Signs the packages of a biglinux/big-kernel build for Secure Boot, after the
+# build and outside it: the build container never holds the key.
+#
+#   secureboot-sign.sh KEY SIGNING_CRT CA_CRT PACKAGE...
+#
+# KEY is the signing key, SIGNING_CRT its certificate, issued by CA_CRT, the
+# certificate users enroll as their MOK. Each package is unpacked, signed and
+# packed again in place, the way makepkg packs it:
+#   - EFI binaries shim starts, with the signing key, so shim follows the
+#     certificate up to the enrolled CA: the kernel image
+#     (usr/lib/modules/*/vmlinuz) and the GRUB of big-secureboot;
+#   - every kernel module not signed by the kernel's own build-time key
+#     (the out-of-tree drivers), which the kernel checks against the signing
+#     certificate built into it.
+# Every signature is checked after it is made, and a package that should carry
+# one and does not stops the run: nothing unsigned reaches the publisher.
+#
+# Runs as root, so the files keep the owners makepkg gave them.
+
+set -euo pipefail
+
+die() {
+	printf 'secureboot-sign: %s\n' "$*" >&2
+	exit 1
+}
+
+(($# >= 4)) || die 'usage: secureboot-sign.sh KEY SIGNING_CRT CA_CRT PACKAGE...'
+key=$1 crt=$2 ca=$3
+shift 3
+((EUID == 0)) || die 'run it as root, so the packages keep their owners'
+for tool in sbsign sbverify sbattach openssl bsdtar zstd xz gzip modinfo; do
+	command -v "$tool" >/dev/null || die "$tool is not installed"
+done
+[[ $(openssl pkey -in "$key" -pubout) == "$(openssl x509 -in "$crt" -noout -pubkey)" ]] ||
+	die "the key does not belong to $crt"
+openssl verify -CAfile "$ca" "$crt" >/dev/null || die "$crt is not issued by $ca"
+
+# What the kernel and kmod report for a module signed with the key: the
+# issuer and serial number the signature names.
+ca_name=$(openssl x509 -in "$ca" -noout -subject -nameopt multiline | sed -n 's/^ *commonName *= //p')
+serial=$(openssl x509 -in "$crt" -noout -serial)
+serial=${serial#serial=}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+sign_efi() {
+	local image=$1
+	# A signature already there would stay beside ours.
+	while [[ $(sbverify --list "$image" 2>/dev/null) == *'signature 1'* ]]; do
+		sbattach --remove "$image" >/dev/null
+	done
+	sbsign --key "$key" --cert "$crt" --output "$image.signed" "$image" >/dev/null
+	mv -f "$image.signed" "$image"
+	sbverify --cert "$crt" "$image" >/dev/null || die "${image#"$root"/} does not verify"
+	printf '  signed %s\n' "${image#"$root"/}"
+}
+
+# Drops the signatures appended to a module: DKMS signs what it builds with a
+# throwaway key of its own.
+strip_module_signature() {
+	local module=$1 size siglen
+	local marker='~Module signature appended~'
+	while size=$(stat -c %s "$module") && ((size > 40)) &&
+		tail -c 28 "$module" | cmp -s - <(printf '%s\n' "$marker"); do
+		# struct module_signature: 8 bytes, then the signature length as a
+		# big-endian 32-bit number, then the marker.
+		siglen=$(od -An -tu1 -j $((size - 32)) -N4 "$module" |
+			awk '{ print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }')
+		truncate -s $((size - 28 - 12 - siglen)) "$module"
+	done
+}
+
+# The kernel's module signature: a detached PKCS#7 without certificates, as
+# scripts/sign-file makes it, then struct module_signature (id_type 2,
+# PKCS#7) and the marker.
+sign_module() {
+	local module=$1 plain compressor siglen shift
+	case $module in
+	*.ko.zst) compressor=zstd ;;
+	*.ko.xz) compressor=xz ;;
+	*.ko.gz) compressor=gzip ;;
+	*) compressor= ;;
+	esac
+	plain=${module%.zst}
+	plain=${plain%.xz}
+	plain=${plain%.gz}
+	[[ -z $compressor ]] || "$compressor" -dqf "$module"
+	strip_module_signature "$plain"
+	openssl cms -sign -binary -noattr -nocerts -nosmimecap -md sha512 \
+		-signer "$crt" -inkey "$key" -in "$plain" -outform DER -out "$plain.p7s"
+	siglen=$(stat -c %s "$plain.p7s")
+	{
+		cat "$plain.p7s"
+		printf '\0\0\002\0\0\0\0\0'
+		for shift in 24 16 8 0; do
+			printf '%b' "\\0$(printf %03o $((siglen >> shift & 255)))"
+		done
+		printf '~Module signature appended~\n'
+	} >>"$plain"
+	rm -f "$plain.p7s"
+	[[ $(modinfo -F signer "$plain") == "$ca_name" && $(modinfo -F sig_key "$plain" | tr -d ':') == "$serial" ]] ||
+		die "${plain#"$root"/} does not carry the signing key's signature"
+	case $compressor in
+	zstd) zstd -qf --rm -19 "$plain" -o "$module" ;;
+	xz) xz -qf --check=crc32 --lzma2=dict=1MiB "$plain" ;;
+	gzip) gzip -qf -9 "$plain" ;;
+	esac
+}
+
+# makepkg's package layout: .MTREE first, then the metadata, then the files.
+repack() {
+	local package=$1 size
+	cd "$root"
+	size=$(du -sk --apparent-size --exclude=.MTREE --exclude=.PKGINFO --exclude=.BUILDINFO \
+		--exclude=.INSTALL --exclude=.CHANGELOG . | cut -f1)
+	sed -i "s/^size = .*/size = $((size * 1024))/" .PKGINFO
+	find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | grep -zv '^\.MTREE$' >"$work/files"
+	LANG=C bsdtar -cnf - --format=mtree \
+		--options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+		--null --files-from "$work/files" | gzip -c -f -n >.MTREE
+	{ printf '.MTREE\0'; cat "$work/files"; } |
+		LANG=C bsdtar --no-fflags -cnf - --null --files-from - |
+		zstd -c -T0 --ultra -20 -q >"$package.new"
+	cd - >/dev/null
+	mv -f "$package.new" "$package"
+}
+
+for package in "$@"; do
+	package=$(realpath "$package")
+	root=$work/root
+	rm -rf "$root"
+	mkdir "$root"
+	bsdtar -xpf "$package" -C "$root"
+	signed=0
+	printf '%s\n' "${package##*/}"
+	# A kernel package always holds its image here; one that does not would
+	# go out unsigned.
+	if compgen -G "$root/usr/lib/modules/*/modules.builtin" >/dev/null &&
+		! compgen -G "$root/usr/lib/modules/*/vmlinuz" >/dev/null; then
+		die "${package##*/} is a kernel package with no usr/lib/modules/*/vmlinuz to sign"
+	fi
+	for image in "$root"/usr/lib/modules/*/vmlinuz "$root"/usr/share/big-secureboot/grubx64.efi \
+		"$root"/usr/share/big-secureboot-live/grubx64.efi; do
+		[[ -f $image ]] || continue
+		sign_efi "$image"
+		signed=$((signed + 1))
+	done
+	while IFS= read -r -d '' module; do
+		plain=${module%.zst}
+		plain=${plain%.xz}
+		plain=${plain%.gz}
+		# The kernel package's own modules carry the build-time key, which
+		# the kernel holds; only modules built apart need the signing key.
+		[[ $(modinfo -F signer "$module" 2>/dev/null) == 'Build time autogenerated kernel key' ]] && continue
+		sign_module "$module"
+		signed=$((signed + 1))
+	done < <(find "$root/usr/lib/modules" -type f \( -name '*.ko' -o -name '*.ko.zst' -o -name '*.ko.xz' -o -name '*.ko.gz' \) -print0 2>/dev/null)
+	if ((signed)); then
+		repack "$package"
+		printf '  %d file(s) signed\n' "$signed"
+	else
+		printf '  nothing to sign\n'
+	fi
+done
