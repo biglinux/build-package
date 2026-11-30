@@ -147,7 +147,7 @@ repack() {
         printf '.MTREE\0'
         cat "$work/files"
     } |
-        LANG=C bsdtar --no-fflags -cnf - --null --files-from - |
+        LANG=C bsdtar --no-fflags --no-read-sparse --numeric-owner -cnf - --null --files-from - |
         zstd -c -T0 --ultra -20 -q >"$package.new"
     cd - >/dev/null
     mv -f "$package.new" "$package"
@@ -159,7 +159,8 @@ for package in "$@"; do
     [[ -f $package && ! -L $package ]] || die "$package is not a plain file"
     rm -rf "$root"
     mkdir "$root"
-    bsdtar -xpf "$package" -C "$root"
+    # By number: names map to the ids of this runner's users, not Arch's.
+    bsdtar -xp --numeric-owner -f "$package" -C "$root"
     signed=0
     printf '%s\n' "${package##*/}"
     for meta in .PKGINFO .MTREE; do
