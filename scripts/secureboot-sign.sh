@@ -156,6 +156,7 @@ repack() {
 for package in "$@"; do
     package=$(realpath "$package")
     root=$work/root
+    [[ -f $package && ! -L $package ]] || die "$package is not a plain file"
     rm -rf "$root"
     mkdir "$root"
     bsdtar -xpf "$package" -C "$root"

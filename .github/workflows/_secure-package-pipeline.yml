@@ -259,7 +259,13 @@ jobs:
           printf '%s\n' "$SIGNING_CERT" > "$keys/signing.crt"
           printf '%s\n' "$CA_CERT" > "$keys/ca.crt"
           mkdir unpacked
-          tar -C unpacked -xf artifact/package.tar
+          tar -C unpacked --no-same-owner --no-same-permissions -xf artifact/package.tar
+          # The tar comes from the build: a link in it would point this job's
+          # writes, and the signer's reads as root, outside it.
+          if [[ -n $(find unpacked -type l -print -quit) ]]; then
+            echo 'The build artifact holds a symbolic link; nothing is signed' >&2
+            exit 1
+          fi
           sudo bash scripts/secureboot-sign.sh "$keys/signing.key" "$keys/signing.crt" "$keys/ca.crt" unpacked/packages/*.pkg.tar.zst
           (cd unpacked/packages && sha256sum ./*.pkg.tar.zst) > unpacked/metadata/SHA256SUMS.unsigned
           tar -C unpacked -cf package.tar .
