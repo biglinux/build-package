@@ -106,9 +106,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       started_at: ${{ steps.timing.outputs.started_at }}
-      # Named here, in the attempt that uploads it: "Re-run failed jobs" runs
-      # its consumers in a later attempt, where github.run_attempt differs.
-      artifact: package-${{ github.run_id }}-${{ github.run_attempt }}
     timeout-minutes: 360
     permissions:
       contents: read
@@ -152,11 +149,15 @@ jobs:
         shell: bash
         run: tar -C dist -cf package.tar .
 
+      # One name per run, not per attempt: "Re-run failed jobs" runs a
+      # consumer in a later attempt than the job that uploaded, and a full
+      # re-run uploads again over it.
       - name: Upload unsigned package artifact
         id: upload
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: package-${{ github.run_id }}-${{ github.run_attempt }}
+          name: package-${{ github.run_id }}
+          overwrite: true
           path: package.tar
           if-no-files-found: error
           compression-level: 0
@@ -221,8 +222,6 @@ jobs:
     environment: secureboot
     permissions:
       contents: read
-    outputs:
-      artifact: package-secureboot-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout trusted pipeline
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -233,7 +232,7 @@ jobs:
       - name: Download and verify build artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ needs.build.outputs.artifact }}
+          name: package-${{ github.run_id }}
           path: artifact
           digest-mismatch: error
 
@@ -274,7 +273,8 @@ jobs:
       - name: Upload signed package artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: package-secureboot-${{ github.run_id }}-${{ github.run_attempt }}
+          name: package-secureboot-${{ github.run_id }}
+          overwrite: true
           path: package.tar
           if-no-files-found: error
           compression-level: 0
@@ -320,7 +320,7 @@ jobs:
       - name: Download and verify build artifact
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: ${{ needs.classify.outputs.secureboot == 'true' && needs.secureboot-sign.outputs.artifact || needs.build.outputs.artifact }}
+          name: ${{ needs.classify.outputs.secureboot == 'true' && 'package-secureboot' || 'package' }}-${{ github.run_id }}
           path: artifact
           digest-mismatch: error
 
