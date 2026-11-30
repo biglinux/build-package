@@ -6,7 +6,7 @@
 #
 # KEY is the signing key, SIGNING_CRT its certificate, issued by CA_CRT, the
 # certificate users enroll as their MOK. Each package is unpacked, signed and
-# packed again in place, the way makepkg packs it:
+# packed again in place, in makepkg's layout:
 #   - EFI binaries shim starts, with the signing key, so shim follows the
 #     certificate up to the enrolled CA: the kernel image
 #     (usr/lib/modules/*/vmlinuz) and the GRUB of big-secureboot;
@@ -132,15 +132,17 @@ sign_module() {
 }
 
 # makepkg's package layout: .MTREE first, then the metadata, then the files.
+# The size is makepkg's: the bytes of the files, each hard link once.
 repack() {
     local package=$1 size
     cd "$root"
-    size=$(du -sk --apparent-size --exclude=.MTREE --exclude=.PKGINFO --exclude=.BUILDINFO \
-        --exclude=.INSTALL --exclude=.CHANGELOG . | cut -f1)
-    sed -i "s/^size = .*/size = $((size * 1024))/" .PKGINFO
+    size=$(find . -type f ! -path ./.MTREE ! -path ./.PKGINFO ! -path ./.BUILDINFO \
+        ! -path ./.INSTALL ! -path ./.CHANGELOG -printf '%i %s\n' |
+        awk '!seen[$1]++ { total += $2 } END { print total + 0 }')
+    sed -i "s/^size = .*/size = $size/" .PKGINFO
     find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | grep -zv '^\.MTREE$' >"$work/files"
     LANG=C bsdtar -cnf - --format=mtree \
-        --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+        --options='!all,use-set,type,uid,gid,mode,time,size,sha256,link' \
         --null --files-from "$work/files" | gzip -c -f -n >"$work/mtree"
     put_back "$work/mtree" .MTREE
     {
@@ -154,9 +156,9 @@ repack() {
 }
 
 for package in "$@"; do
+    [[ -f $package && ! -L $package ]] || die "$package is not a plain file"
     package=$(realpath "$package")
     root=$work/root
-    [[ -f $package && ! -L $package ]] || die "$package is not a plain file"
     rm -rf "$root"
     mkdir "$root"
     # By number: names map to the ids of this runner's users, not Arch's.

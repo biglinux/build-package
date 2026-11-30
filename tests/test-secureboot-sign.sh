@@ -120,7 +120,12 @@ check 'the module the kernel signed keeps its signature' 'Build time autogenerat
     "$(modinfo -F signer "$out/usr/lib/modules/test/kernel/builtin.ko.zst")"
 check '.MTREE lists the signed module' 1 \
     "$(zcat "$out/.MTREE" | grep -c "sha256digest=$(sha256sum "$out/usr/lib/modules/test/extra/driver.ko.zst" | cut -d' ' -f1)")"
-check '.PKGINFO size is the unpacked size' "$(du -sk --apparent-size --exclude=.MTREE --exclude=.PKGINFO "$out" | cut -f1)" \
-    "$(($(sed -n 's/^size = //p' "$out/.PKGINFO") / 1024))"
+# makepkg's own dirsize, over the files without the metadata.
+files=$work/files
+cp -a "$out" "$files"
+rm -f "$files/.MTREE" "$files/.PKGINFO"
+check '.PKGINFO size is what makepkg counts' \
+    "$(cd "$files" && bash -c 'source /usr/share/makepkg/util/dirsize.sh && dirsize')" \
+    "$(sed -n 's/^size = //p' "$out/.PKGINFO")"
 
 exit "$fail"
