@@ -16,7 +16,10 @@
 # Every signature is checked after it is made, and a package that should carry
 # one and does not stops the run: nothing unsigned reaches the publisher.
 #
-# Runs as root, so the files keep the owners makepkg gave them.
+# Runs as root, so the files keep the owners makepkg gave them. The package
+# comes from a build that runs code from outside, and root follows a link
+# wherever it points: every file is read and written as a plain file reached
+# without one, and signed as a copy put back by rename.
 
 set -euo pipefail
 
@@ -43,16 +46,32 @@ serial=$(openssl x509 -in "$crt" -noout -serial)
 serial=${serial#serial=}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+work=$(realpath "$work")
+
+# A path the package does not redirect: no link along it.
+physical() {
+	[[ $(realpath -e -- "$1" 2>/dev/null) == "$1" ]]
+}
+
+# Puts the signed copy at the package's path with the original's owner and
+# mode.
+put_back() {
+	chown --reference="$2" "$1"
+	chmod --reference="$2" "$1"
+	mv -f "$1" "$2"
+}
 
 sign_efi() {
-	local image=$1
+	local image=$1 copy=$work/image.efi
+	cp "$image" "$copy"
 	# A signature already there would stay beside ours.
-	while [[ $(sbverify --list "$image" 2>/dev/null) == *'signature 1'* ]]; do
-		sbattach --remove "$image" >/dev/null
+	while [[ $(sbverify --list "$copy" 2>/dev/null) == *'signature 1'* ]]; do
+		sbattach --remove "$copy" >/dev/null
 	done
-	sbsign --key "$key" --cert "$crt" --output "$image.signed" "$image" >/dev/null
-	mv -f "$image.signed" "$image"
-	sbverify --cert "$crt" "$image" >/dev/null || die "${image#"$root"/} does not verify"
+	sbsign --key "$key" --cert "$crt" --output "$copy.signed" "$copy" >/dev/null
+	sbverify --cert "$crt" "$copy.signed" >/dev/null || die "${image#"$root"/} does not verify"
+	put_back "$copy.signed" "$image"
+	rm -f "$copy"
 	printf '  signed %s\n' "${image#"$root"/}"
 }
 
@@ -75,17 +94,18 @@ strip_module_signature() {
 # scripts/sign-file makes it, then struct module_signature (id_type 2,
 # PKCS#7) and the marker.
 sign_module() {
-	local module=$1 plain compressor siglen shift
+	local module=$1 plain=$work/module.ko compressor siglen shift
 	case $module in
 	*.ko.zst) compressor=zstd ;;
 	*.ko.xz) compressor=xz ;;
 	*.ko.gz) compressor=gzip ;;
 	*) compressor= ;;
 	esac
-	plain=${module%.zst}
-	plain=${plain%.xz}
-	plain=${plain%.gz}
-	[[ -z $compressor ]] || "$compressor" -dqf "$module"
+	if [[ -n $compressor ]]; then
+		"$compressor" -dc "$module" >"$plain"
+	else
+		cp "$module" "$plain"
+	fi
 	strip_module_signature "$plain"
 	openssl cms -sign -binary -noattr -nocerts -nosmimecap -md sha512 \
 		-signer "$crt" -inkey "$key" -in "$plain" -outform DER -out "$plain.p7s"
@@ -100,12 +120,15 @@ sign_module() {
 	} >>"$plain"
 	rm -f "$plain.p7s"
 	[[ $(modinfo -F signer "$plain") == "$ca_name" && $(modinfo -F sig_key "$plain" | tr -d ':') == "$serial" ]] ||
-		die "${plain#"$root"/} does not carry the signing key's signature"
+		die "${module#"$root"/} does not carry the signing key's signature"
 	case $compressor in
-	zstd) zstd -qf --rm -19 "$plain" -o "$module" ;;
-	xz) xz -qf --check=crc32 --lzma2=dict=1MiB "$plain" ;;
-	gzip) gzip -qf -9 "$plain" ;;
+	zstd) zstd -qc -19 "$plain" >"$work/signed.ko" ;;
+	xz) xz -qc --check=crc32 --lzma2=dict=1MiB "$plain" >"$work/signed.ko" ;;
+	gzip) gzip -qcn -9 "$plain" >"$work/signed.ko" ;;
+	*) cp "$plain" "$work/signed.ko" ;;
 	esac
+	rm -f "$plain"
+	put_back "$work/signed.ko" "$module"
 }
 
 # makepkg's package layout: .MTREE first, then the metadata, then the files.
@@ -118,7 +141,8 @@ repack() {
 	find . -mindepth 1 -printf '%P\0' | LC_ALL=C sort -z | grep -zv '^\.MTREE$' >"$work/files"
 	LANG=C bsdtar -cnf - --format=mtree \
 		--options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
-		--null --files-from "$work/files" | gzip -c -f -n >.MTREE
+		--null --files-from "$work/files" | gzip -c -f -n >"$work/mtree"
+	put_back "$work/mtree" .MTREE
 	{ printf '.MTREE\0'; cat "$work/files"; } |
 		LANG=C bsdtar --no-fflags -cnf - --null --files-from - |
 		zstd -c -T0 --ultra -20 -q >"$package.new"
@@ -134,6 +158,11 @@ for package in "$@"; do
 	bsdtar -xpf "$package" -C "$root"
 	signed=0
 	printf '%s\n' "${package##*/}"
+	for meta in .PKGINFO .MTREE; do
+		if [[ ! -f $root/$meta ]] || ! physical "$root/$meta"; then
+			die "${package##*/} has no $meta file"
+		fi
+	done
 	# A kernel package always holds its image here; one that does not would
 	# go out unsigned.
 	if compgen -G "$root/usr/lib/modules/*/modules.builtin" >/dev/null &&
@@ -142,14 +171,17 @@ for package in "$@"; do
 	fi
 	for image in "$root"/usr/lib/modules/*/vmlinuz "$root"/usr/share/big-secureboot/grubx64.efi \
 		"$root"/usr/share/big-secureboot-live/grubx64.efi; do
-		[[ -f $image ]] || continue
+		[[ -e $image || -L $image ]] || continue
+		if [[ ! -f $image ]] || ! physical "$image"; then
+			die "${image#"$root"/} is not a plain file of the package"
+		fi
 		sign_efi "$image"
 		signed=$((signed + 1))
 	done
+	if [[ -e $root/usr/lib/modules || -L $root/usr/lib/modules ]]; then
+		physical "$root/usr/lib/modules" || die "${package##*/} reaches usr/lib/modules through a link"
+	fi
 	while IFS= read -r -d '' module; do
-		plain=${module%.zst}
-		plain=${plain%.xz}
-		plain=${plain%.gz}
 		# The kernel package's own modules carry the build-time key, which
 		# the kernel holds; only modules built apart need the signing key.
 		[[ $(modinfo -F signer "$module" 2>/dev/null) == 'Build time autogenerated kernel key' ]] && continue

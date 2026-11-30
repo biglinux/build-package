@@ -46,7 +46,8 @@ siglen=$(od -An -tu1 -j $((size - 32)) -N4 "$root/usr/lib/modules/test/extra/dri
 truncate -s $((size - 40 - siglen)) "$root/usr/lib/modules/test/extra/driver.ko"
 zstd -qf --rm "$root/usr/lib/modules/test/extra/driver.ko"
 printf 'pkgname = test\npkgver = 1-1\nsize = 1\n' >"$root/.PKGINFO"
-(cd "$root" && bsdtar --zstd -cf "$work/test-1-1-x86_64.pkg.tar.zst" .PKGINFO usr)
+: >"$root/.MTREE"
+(cd "$root" && bsdtar --zstd -cf "$work/test-1-1-x86_64.pkg.tar.zst" .MTREE .PKGINFO usr)
 
 refused=0
 fakeroot bash "$sign" other.key signing.crt ca.crt test-1-1-x86_64.pkg.tar.zst >/dev/null 2>&1 || refused=1
@@ -57,10 +58,44 @@ kernel=$work/kernel
 mkdir -p "$kernel/usr/lib/modules/test"
 : >"$kernel/usr/lib/modules/test/modules.builtin"
 printf 'pkgname = kernel\npkgver = 1-1\nsize = 1\n' >"$kernel/.PKGINFO"
-(cd "$kernel" && bsdtar --zstd -cf "$work/kernel-1-1-x86_64.pkg.tar.zst" .PKGINFO usr)
+: >"$kernel/.MTREE"
+(cd "$kernel" && bsdtar --zstd -cf "$work/kernel-1-1-x86_64.pkg.tar.zst" .MTREE .PKGINFO usr)
 refused=0
 fakeroot bash "$sign" signing.key signing.crt ca.crt kernel-1-1-x86_64.pkg.tar.zst >/dev/null 2>&1 || refused=1
 check 'a kernel package without its image is refused' 1 "$refused"
+
+# Packages a build could make to point the signer outside them: each is
+# refused, and the files outside keep their bytes.
+outside=$work/outside
+mkdir -p "$outside/kernel"
+cp "$efi" "$outside/kernel/vmlinuz"
+printf 'untouched\n' >"$outside/file"
+before=$(cat "$outside/file" "$outside/kernel/vmlinuz" | sha256sum)
+hostile=$work/hostile
+stage() { # stage PKGNAME: a package with a GRUB image to sign, in $hostile
+	rm -rf "$hostile"
+	mkdir -p "$hostile/usr/share/big-secureboot"
+	cp "$efi" "$hostile/usr/share/big-secureboot/grubx64.efi"
+	printf 'pkgname = %s\npkgver = 1-1\nsize = 1\n' "$1" >"$hostile/.PKGINFO"
+	: >"$hostile/.MTREE"
+}
+refuse() { # refuse NAME: signs $hostile and expects a refusal
+	local refused=0
+	(cd "$hostile" && bsdtar --zstd -cf "$work/hostile-1-1-x86_64.pkg.tar.zst" .MTREE .PKGINFO usr)
+	fakeroot bash "$sign" signing.key signing.crt ca.crt hostile-1-1-x86_64.pkg.tar.zst >/dev/null 2>&1 || refused=1
+	check "$1 is refused" 1 "$refused"
+	check "$1 leaves the files outside alone" "$before" "$(cat "$outside/file" "$outside/kernel/vmlinuz" | sha256sum)"
+}
+stage hostile
+ln -sf "$outside/file" "$hostile/.MTREE"
+refuse '.MTREE as a link'
+stage hostile
+ln -sf "$outside/file" "$hostile/.PKGINFO"
+refuse '.PKGINFO as a link'
+stage hostile
+mkdir -p "$hostile/usr/lib/modules"
+ln -s "$outside/kernel" "$hostile/usr/lib/modules/test"
+refuse 'a kernel image behind a linked directory'
 
 fakeroot bash "$sign" signing.key signing.crt ca.crt test-1-1-x86_64.pkg.tar.zst >/dev/null
 out=$work/out
