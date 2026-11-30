@@ -96,6 +96,9 @@ stage hostile
 mkdir -p "$hostile/usr/lib/modules"
 ln -s "$outside/kernel" "$hostile/usr/lib/modules/test"
 refuse 'a kernel image behind a linked directory'
+stage big-secureboot
+rm "$hostile/usr/share/big-secureboot/grubx64.efi"
+refuse 'big-secureboot without its GRUB'
 
 fakeroot bash "$sign" signing.key signing.crt ca.crt test-1-1-x86_64.pkg.tar.zst >/dev/null
 out=$work/out

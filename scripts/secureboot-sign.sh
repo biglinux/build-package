@@ -163,12 +163,19 @@ for package in "$@"; do
 			die "${package##*/} has no $meta file"
 		fi
 	done
+	pkgname=$(sed -n 's/^pkgname = //p' "$root/.PKGINFO")
 	# A kernel package always holds its image here; one that does not would
 	# go out unsigned.
 	if compgen -G "$root/usr/lib/modules/*/modules.builtin" >/dev/null &&
 		! compgen -G "$root/usr/lib/modules/*/vmlinuz" >/dev/null; then
 		die "${package##*/} is a kernel package with no usr/lib/modules/*/vmlinuz to sign"
 	fi
+	# These two packages exist to carry their GRUB.
+	case $pkgname in
+	big-secureboot | big-secureboot-live)
+		[[ -e $root/usr/share/$pkgname/grubx64.efi ]] || die "${package##*/} has no usr/share/$pkgname/grubx64.efi to sign"
+		;;
+	esac
 	for image in "$root"/usr/lib/modules/*/vmlinuz "$root"/usr/share/big-secureboot/grubx64.efi \
 		"$root"/usr/share/big-secureboot-live/grubx64.efi; do
 		[[ -e $image || -L $image ]] || continue
