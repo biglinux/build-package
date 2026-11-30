@@ -46,6 +46,7 @@ on:
         type: string
         default: ""
       builder_image:
+        description: Ignored; the build runs in the image pinned below, and callers still pass it
         required: false
         type: string
         default: talesam/community-build:latest
