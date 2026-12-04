@@ -82,6 +82,23 @@ Server = $url
 EOF_REPO
 }
 
+# pacman takes a package from the first repository that has it, and installed
+# systems list biglinux-priority before Manjaro's own.
+prepend_repo() {
+    local name=$1 url=$2 tmp
+    tmp=$(mktemp)
+    awk -v name="$name" -v url="$url" '
+        !done && /^\[[^]]+\]$/ && $0 != "[options]" {
+            printf "[%s]\nSigLevel = PackageRequired\nServer = %s\n\n", name, url
+            done=1
+        }
+        { print }
+        END { if (!done) exit 1 }
+    ' /etc/pacman.conf > "$tmp"
+    as_root install -m 0644 "$tmp" /etc/pacman.conf
+    rm -f "$tmp"
+}
+
 configure_repositories() {
     local branch=$1 manjaro_branch=$2 mirror=$3
 
@@ -107,10 +124,11 @@ configure_repositories() {
     # shellcheck disable=SC2016
     local community='https://repo.communitybig.org/$repo/$arch'
 
-    # Repository order is intentional: the target branch comes first and
-    # stable repositories are only fallbacks where required.
+    # biglinux-priority comes first, as on installed systems; then the target
+    # branch, with stable repositories only as fallbacks.
     case "$branch" in
         stable)
+            prepend_repo biglinux-priority "$biglinux"
             append_repo community-stable "$community"
             append_repo biglinux-stable "$biglinux"
             append_repo biglinux-extra "$biglinux"
@@ -118,12 +136,13 @@ configure_repositories() {
         priority)
             # biglinux-priority overrides stable on users' machines, so its
             # packages build against stable with priority itself first.
-            append_repo biglinux-priority "$biglinux"
+            prepend_repo biglinux-priority "$biglinux"
             append_repo community-stable "$community"
             append_repo biglinux-stable "$biglinux"
             append_repo biglinux-extra "$biglinux"
             ;;
         testing)
+            prepend_repo biglinux-priority "$biglinux"
             append_repo community-testing "$community"
             append_repo community-stable "$community"
             append_repo biglinux-testing "$biglinux"
@@ -131,6 +150,7 @@ configure_repositories() {
             append_repo biglinux-extra "$biglinux"
             ;;
         extra|aur)
+            prepend_repo biglinux-priority "$biglinux"
             append_repo community-extra "$community"
             append_repo community-testing "$community"
             append_repo community-stable "$community"
