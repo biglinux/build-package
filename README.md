@@ -284,9 +284,10 @@ Default repository priority:
 
 | Destination | Repository priority |
 |---|---|
-| `stable` | `community-stable`, `biglinux-stable` |
-| `testing` | `community-testing`, `community-stable`, `biglinux-testing`, `biglinux-stable` |
-| `extra` / `aur` | `community-extra`, `community-testing`, `community-stable`, `biglinux-testing`, `biglinux-stable` |
+| `stable` | `biglinux-priority` (before Manjaro's), `community-stable`, `biglinux-stable` |
+| `testing` | `biglinux-priority` (before Manjaro's), `community-testing`, `community-stable`, `biglinux-testing`, `biglinux-stable` |
+| `priority` | `biglinux-priority` (before Manjaro's), `community-stable`, `biglinux-stable` |
+| `extra` / `aur` | `biglinux-priority` (before Manjaro's), `community-extra`, `community-testing`, `community-stable`, `biglinux-testing`, `biglinux-stable` |
 
 This ensures that packages are compiled with the current libraries used by the selected rolling-release environment.
 
