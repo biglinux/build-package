@@ -1,0 +1,7 @@
+paths:
+  .github/workflows/_secure-package-pipeline.yml:
+    ignore:
+      # actionlint 1.7.12 does not know GitHub's $/ self-repository syntax
+      # (rhysd/actionlint#732). Drop this once a release reads it; until then
+      # it does not check that step's inputs either.
+      - 'specifying action "\$/" in invalid format because ref is missing'
