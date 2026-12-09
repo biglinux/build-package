@@ -197,12 +197,20 @@ jobs:
         shell: bash
         env:
           SOURCE_URL: ${{ inputs.source_url }}
+          SOURCE_BRANCH: ${{ inputs.source_branch }}
           BUILD_ENV: ${{ inputs.build_env }}
         run: |
           url=${SOURCE_URL%/}
           url=${url%.git}
           secureboot=false
           if [[ $BUILD_ENV != aur && ${url,,} == https://github.com/biglinux/big-kernel ]]; then
+            # Only big-kernel's main is signed: any other branch could carry
+            # code no one reviewed, and the dispatch names the branch freely.
+            # An empty branch clones the default one, which is main.
+            if [[ -n $SOURCE_BRANCH && $SOURCE_BRANCH != main ]]; then
+              echo "::error::big-kernel is signed for Secure Boot only from main, not from '$SOURCE_BRANCH'"
+              exit 1
+            fi
             secureboot=true
           fi
           echo "secureboot=$secureboot" >> "$GITHUB_OUTPUT"
