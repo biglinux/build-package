@@ -368,6 +368,9 @@ builder image, signs the packages before `publish` takes them.
 
 - `classify` decides, once, whether the source is big-kernel (a trailing
   slash or `.git` in the URL does not change the answer; AUR builds never are).
+  big-kernel builds only from `main` (or no `source_branch`, which clones
+  `main`): any other branch fails here, so nothing from an unreviewed branch is
+  signed or published.
 - `secureboot-sign` runs `scripts/secureboot-sign.sh`: it signs
   `usr/lib/modules/*/vmlinuz` and the `grubx64.efi` of big-secureboot with the
   signing key, and every module the kernel did not sign at build time, checks
