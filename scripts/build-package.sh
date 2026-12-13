@@ -4,6 +4,10 @@ set -Eeuo pipefail
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Every pacman transaction that downloads goes through it, makepkg and yay
+# included, so a download the CDN cuts does not fail the build.
+PACMAN_RETRY=/usr/local/bin/pacman-retry
+
 as_root() {
     if (( EUID == 0 )); then
         "$@"
@@ -34,6 +38,7 @@ as_builduser_in() {
         BIGLINUX_BUILD_VERSION="${BIGLINUX_BUILD_VERSION:-}" \
         BIGLINUX_GIT_BRANCH="${BIGLINUX_GIT_BRANCH:-}" \
         BIG_PKGSTAMP="${BIG_PKGSTAMP:-}" \
+        PACMAN="$PACMAN_RETRY" \
         bash -c 'directory=$1; shift; cd -- "$directory"; exec "$@"' \
         _ "$directory" "$@"
 }
@@ -165,8 +170,8 @@ configure_repositories() {
     fi
 
     log 'Updating the complete rolling-release environment'
-    as_root pacman -Syyu --needed --noconfirm --noprogressbar
-    as_root pacman -S --needed --noconfirm --noprogressbar \
+    as_root "$PACMAN_RETRY" -Syyu --needed --noconfirm --noprogressbar
+    as_root "$PACMAN_RETRY" -S --needed --noconfirm --noprogressbar \
         base-devel git gnupg jq namcap rsync sudo
 }
 
@@ -181,7 +186,7 @@ ensure_build_user() {
 
     # makepkg --syncdeps and AUR helpers need pacman. This permission exists
     # only inside the disposable, secret-free build container.
-    printf 'builduser ALL=(root) NOPASSWD: /usr/bin/pacman\n' | \
+    printf 'builduser ALL=(root) NOPASSWD: /usr/bin/pacman, %s\n' "$PACMAN_RETRY" | \
         as_root tee /etc/sudoers.d/biglinux-build-pacman >/dev/null
     as_root chmod 0440 /etc/sudoers.d/biglinux-build-pacman
 }
@@ -397,7 +402,7 @@ install_aur_dependencies() {
     ((${#deps[@]} > 0)) || return 0
     log "Installing ${#deps[@]} declared dependencies with yay"
     as_builduser env HOME=/home/builduser \
-        yay -S --asdeps --needed --noconfirm \
+        yay --pacman "$PACMAN_RETRY" -S --asdeps --needed --noconfirm \
         --answerclean None --answerdiff None "${deps[@]}"
 }
 
@@ -502,6 +507,7 @@ main() {
     validate_enum "$BRANCH_TYPE" stable testing priority extra aur
 
     rm -rf "$DIST_DIR"
+    as_root install -m 0755 "$(dirname -- "${BASH_SOURCE[0]}")/pacman-retry.sh" "$PACMAN_RETRY"
     configure_repositories "$BRANCH_TYPE" "$MANJARO_BRANCH" "$PACMAN_MIRROR"
     ensure_build_user
     configure_makepkg
